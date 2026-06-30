@@ -30,187 +30,6 @@ pubs_hal_pl = (
 )
 all_struct_ids_pl = pl.read_csv(Path(rootdir, "data", "all_bioeenvis_struct_ids_series.csv"))
 
-#Retrieve works recorded in HAL from OpenAlex ——————────────────────────────────────────────────────────────────────────
-# Split by DOI ---
-pubs_with_doi = pubs_hal_pl.filter(
-    (pl.col("doiId_s").is_not_null()) & (pl.col("doiId_s") != "")
-)
-pubs_without_doi = pubs_hal_pl.filter(
-    (pl.col("doiId_s").is_null()) | (pl.col("doiId_s") == "")
-)
-
-#Check columns in works table
-works_schema = con.execute("""
-    SELECT * FROM read_parquet('s3://openalex/works.parquet')
-    LIMIT 0
-""").description
-works_columns = [col[0] for col in works_schema]
-
-#Load basic info for all works
-works_pl = con.execute("""
-    SELECT
-        id, doi, display_name, publication_year
-    FROM read_parquet('s3://openalex/works.parquet')
-    WHERE publication_year >= 2005
-""").pl()
-
-#Match by DOI
-pubs_hal_pl_matched = pubs_hal_pl.join(
-    works_pl,
-    on="doiId_s",
-    how="left"
-)
-
-#Subset remaining works to be matched
-unmatched_pl = pl.concat([
-    pubs_hal_pl_matched.filter(pl.col("openalex_id").is_null()),
-    pubs_without_doi],
-    how='vertical'
-)
-
-#Retrieve with fuzzy matching  ——————───────────────────────────────────────────────────────────────────────────────────
-# ── Constants ─────────────────────────────────────────────────────────────────
-YEAR_WINDOW     = 1        # compare HAL year Y against works from Y-1 to Y+1
-TFIDF_THRESHOLD = 0.5      # min cosine similarity to pass a work to the fuzz stage
-FUZZ_THRESHOLD  = 85       # min token_set_ratio to accept a confirmed match
-TOP_K           = 10       # number of TF-IDF candidates to rerank per HAL title
-HAL_BATCH       = 500      # number of HAL titles to densify at once (memory control)
-
-title_matches = []
-
-# ── Collect the unique years present in the unmatched HAL set ─────────────────
-# We iterate by HAL year, not works year, since HAL titles drive the queries.
-hal_years = sorted(
-    unmatched_pl["producedDateY_i"].drop_nulls().unique().to_list()
-)
-
-for year in tqdm(hal_years, desc="Year"):
-
-    # ── 1. Pull works for the year window directly from DuckDB ────────────────
-    # Predicate pushdown on the parquet file means DuckDB only reads the
-    # row-groups whose min/max statistics overlap the year range —
-    # far faster and cheaper than loading all 300M works into Python.
-    works_year_pl = con.execute("""
-        SELECT
-            id,
-            display_name,
-            primary_location.source.display_name AS journal_oa
-        FROM read_parquet('s3://openalex/works.parquet')
-        WHERE publication_year BETWEEN ? AND ?
-    """, [year - YEAR_WINDOW, year + YEAR_WINDOW]).pl()
-
-    if len(works_year_pl) == 0:
-        continue
-
-    # ── 2. Normalise works titles once (before fitting the vectorizer) ─────────
-    # Lowercase + strip here rather than inside the vectorizer so we keep one
-    # clean copy of the original-case titles for rapidfuzz (which lowercases
-    # internally — no need to pre-process for it).
-    works_titles_orig = works_year_pl["display_name"].to_list()
-    works_titles_norm = [(t or "").lower().strip() for t in works_titles_orig]
-    works_ids         = works_year_pl["id"].to_list()
-    works_journals    = works_year_pl["journal_oa"].to_list()
-
-    # ── 3. Fit a fresh TF-IDF vectorizer on this year's works ─────────────────
-    # We re-fit per year rather than globally because:
-    #   a) we can't hold 300M works in memory to fit globally
-    #   b) IDF values are still meaningful within a year window —
-    #      n-grams that are rare in 2012's literature are penalised correctly
-    # max_features caps vocabulary size, keeping the sparse matrix bounded.
-    vectorizer = TfidfVectorizer(
-        analyzer="char_wb",     # character n-grams bounded by word edges
-        ngram_range=(3, 4),     # trigrams + 4-grams: tolerant of typos/hyphens
-        min_df=2,               # drop n-grams seen in only one title (noise)
-        sublinear_tf=True,      # replace raw count with 1+log(count)
-        dtype=np.float32,       # half the memory of float64
-        max_features=300_000,   # hard cap on vocabulary: limits matrix width
-    )
-    # fit_transform learns vocabulary + IDF from works, then encodes them.
-    # Shape: (n_works_in_window, vocab_size) — sparse CSR
-    works_matrix = vectorizer.fit_transform(works_titles_norm)
-
-    # ── 4. Get the HAL titles for this exact year ──────────────────────────────
-    hal_group = unmatched_pl.filter(pl.col("producedDateY_i") == year)
-    hal_titles_orig = hal_group["title_s"].to_list()
-    hal_titles_norm = [(t or "").lower().strip() for t in hal_titles_orig]
-    hal_docids      = hal_group["docid"].to_list()
-
-    # .transform reuses the vocabulary + IDF learned from works above.
-    # Any HAL n-gram absent from that vocabulary is silently zeroed out —
-    # this is fine; it just means rare HAL-specific terms are unrepresented.
-    # Shape: (n_hal_in_year, vocab_size) — sparse CSR
-    hal_matrix = vectorizer.transform(hal_titles_norm)
-
-    # ── 5. Compute cosine similarity in HAL-side batches ──────────────────────
-    # We never materialise the full (n_hal × n_works) matrix.
-    # Instead we densify HAL_BATCH rows at a time:
-    #   HAL_BATCH=500, n_works=15M → each slice is 500 × 15M × 4 bytes ≈ 30 GB
-    # That's still large; reduce HAL_BATCH further if memory is tight.
-    # The works_matrix stays sparse throughout — never densified.
-    for start in range(0, len(hal_titles_norm), HAL_BATCH):
-        end       = min(start + HAL_BATCH, len(hal_titles_norm))
-        hal_batch = hal_matrix[start:end]   # (batch, vocab) sparse
-
-        # Sparse × sparse.T → dense (batch, n_works).
-        # sklearn L2-normalises both matrices at fit/transform time,
-        # so this dot product directly equals cosine similarity.
-        sims = (hal_batch @ works_matrix.T).toarray()
-
-        for local_i in range(sims.shape[0]):
-            global_hal_i = start + local_i
-            row = sims[local_i]   # 1-D array of cosine scores, length = n_works
-
-            # ── 6. Top-k retrieval ─────────────────────────────────────────────
-            # argpartition is O(n) — rearranges the array so the TOP_K highest
-            # values land at the end, without fully sorting the whole array.
-            # We then sort only those TOP_K positions: O(TOP_K log TOP_K) ≈ O(1).
-            # Full argsort on 15M values would be O(n log n) — 100× slower.
-            if len(row) <= TOP_K:
-                topk = np.argsort(row)[::-1]
-            else:
-                part = np.argpartition(row, -TOP_K)[-TOP_K:]
-                topk = part[np.argsort(row[part])[::-1]]
-
-            # Drop candidates that didn't clear the cosine threshold.
-            # This avoids paying rapidfuzz costs on implausible matches.
-            topk = topk[row[topk] >= TFIDF_THRESHOLD]
-            if len(topk) == 0:
-                continue
-
-            # ── 7. Rapidfuzz reranking ─────────────────────────────────────────
-            # We call token_set_ratio on at most TOP_K pairs — never on all works.
-            # token_set_ratio: tokenises both strings, scores the sorted
-            # intersection + remainders. Handles word reordering and subtitles.
-            hal_orig   = hal_titles_orig[global_hal_i]
-            best_score = -1
-            best_idx   = None
-            best_tfidf = 0.0
-
-            for j, w_idx in enumerate(topk):
-                score = fuzz.token_set_ratio(hal_orig, works_titles_orig[w_idx])
-                if score > best_score:
-                    best_score = score
-                    best_idx   = w_idx
-                    best_tfidf = float(row[w_idx])
-
-            if best_score >= FUZZ_THRESHOLD:
-                title_matches.append({
-                    "docid":           hal_docids[global_hal_i],
-                    "openalex_id":     works_ids[best_idx],
-                    "matched_title":   works_titles_orig[best_idx],
-                    "matched_journal": works_journals[best_idx],
-                    "fuzz_score":      best_score,
-                    "tfidf_score":     best_tfidf,
-                })
-
-    # ── 8. Explicitly free the large objects before the next year ─────────────
-    # Python's garbage collector will eventually reclaim these, but with objects
-    # this large it's safer to be explicit — avoids two year-slices coexisting.
-    del works_matrix, hal_matrix, works_year_pl, sims
-
-# ── Collect ───────────────────────────────────────────────────────────────────
-matches_pl = pl.DataFrame(title_matches) if title_matches else pl.DataFrame()
-
 #———————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 #Extract FR authors from HAL ———————————————————————————————————————————————————————————————————————————————————————————
 #———————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -499,8 +318,191 @@ works_authorships_columns = [col[0] for col in works_authorships_schema]
 #Classify placenames by scale
 
 
+#Retrieve works recorded in HAL from OpenAlex ——————────────────────────────────────────────────────────────────────────
+# Split by DOI ---
+pubs_with_doi = pubs_hal_pl.filter(
+    (pl.col("doiId_s").is_not_null()) & (pl.col("doiId_s") != "")
+)
+pubs_without_doi = pubs_hal_pl.filter(
+    (pl.col("doiId_s").is_null()) | (pl.col("doiId_s") == "")
+)
 
-##########################################################################################################################
+#Check columns in works table
+works_schema = con.execute("""
+    SELECT * FROM read_parquet('s3://openalex/works.parquet')
+    LIMIT 0
+""").description
+works_columns = [col[0] for col in works_schema]
+
+#Load basic info for all works
+works_pl = con.execute("""
+    SELECT
+        id, doi, display_name, publication_year
+    FROM read_parquet('s3://openalex/works.parquet')
+    WHERE publication_year >= 2005
+""").pl()
+
+#Match by DOI
+pubs_hal_pl_matched = pubs_hal_pl.join(
+    works_pl,
+    on="doiId_s",
+    how="left"
+)
+
+#Subset remaining works to be matched
+unmatched_pl = pl.concat([
+    pubs_hal_pl_matched.filter(pl.col("openalex_id").is_null()),
+    pubs_without_doi],
+    how='vertical'
+)
+
+############################# THIS STILL NEEDS TO BE TESTED ############################################################
+#Retrieve with fuzzy matching  ——————───────────────────────────────────────────────────────────────────────────────────
+# ── Constants ─────────────────────────────────────────────────────────────────
+YEAR_WINDOW     = 1        # compare HAL year Y against works from Y-1 to Y+1
+TFIDF_THRESHOLD = 0.5      # min cosine similarity to pass a work to the fuzz stage
+FUZZ_THRESHOLD  = 85       # min token_set_ratio to accept a confirmed match
+TOP_K           = 10       # number of TF-IDF candidates to rerank per HAL title
+HAL_BATCH       = 500      # number of HAL titles to densify at once (memory control)
+
+title_matches = []
+
+# ── Collect the unique years present in the unmatched HAL set ─────────────────
+# We iterate by HAL year, not works year, since HAL titles drive the queries.
+hal_years = sorted(
+    unmatched_pl["producedDateY_i"].drop_nulls().unique().to_list()
+)
+
+for year in tqdm(hal_years, desc="Year"):
+
+    # ── 1. Pull works for the year window directly from DuckDB ────────────────
+    # Predicate pushdown on the parquet file means DuckDB only reads the
+    # row-groups whose min/max statistics overlap the year range —
+    # far faster and cheaper than loading all 300M works into Python.
+    works_year_pl = con.execute("""
+        SELECT
+            id,
+            display_name,
+            primary_location.source.display_name AS journal_oa
+        FROM read_parquet('s3://openalex/works.parquet')
+        WHERE publication_year BETWEEN ? AND ?
+    """, [year - YEAR_WINDOW, year + YEAR_WINDOW]).pl()
+
+    if len(works_year_pl) == 0:
+        continue
+
+    # ── 2. Normalise works titles once (before fitting the vectorizer) ─────────
+    # Lowercase + strip here rather than inside the vectorizer so we keep one
+    # clean copy of the original-case titles for rapidfuzz (which lowercases
+    # internally — no need to pre-process for it).
+    works_titles_orig = works_year_pl["display_name"].to_list()
+    works_titles_norm = [(t or "").lower().strip() for t in works_titles_orig]
+    works_ids         = works_year_pl["id"].to_list()
+    works_journals    = works_year_pl["journal_oa"].to_list()
+
+    # ── 3. Fit a fresh TF-IDF vectorizer on this year's works ─────────────────
+    # We re-fit per year rather than globally because:
+    #   a) we can't hold 300M works in memory to fit globally
+    #   b) IDF values are still meaningful within a year window —
+    #      n-grams that are rare in 2012's literature are penalised correctly
+    # max_features caps vocabulary size, keeping the sparse matrix bounded.
+    vectorizer = TfidfVectorizer(
+        analyzer="char_wb",     # character n-grams bounded by word edges
+        ngram_range=(3, 4),     # trigrams + 4-grams: tolerant of typos/hyphens
+        min_df=2,               # drop n-grams seen in only one title (noise)
+        sublinear_tf=True,      # replace raw count with 1+log(count)
+        dtype=np.float32,       # half the memory of float64
+        max_features=300_000,   # hard cap on vocabulary: limits matrix width
+    )
+    # fit_transform learns vocabulary + IDF from works, then encodes them.
+    # Shape: (n_works_in_window, vocab_size) — sparse CSR
+    works_matrix = vectorizer.fit_transform(works_titles_norm)
+
+    # ── 4. Get the HAL titles for this exact year ──────────────────────────────
+    hal_group = unmatched_pl.filter(pl.col("producedDateY_i") == year)
+    hal_titles_orig = hal_group["title_s"].to_list()
+    hal_titles_norm = [(t or "").lower().strip() for t in hal_titles_orig]
+    hal_docids      = hal_group["docid"].to_list()
+
+    # .transform reuses the vocabulary + IDF learned from works above.
+    # Any HAL n-gram absent from that vocabulary is silently zeroed out —
+    # this is fine; it just means rare HAL-specific terms are unrepresented.
+    # Shape: (n_hal_in_year, vocab_size) — sparse CSR
+    hal_matrix = vectorizer.transform(hal_titles_norm)
+
+    # ── 5. Compute cosine similarity in HAL-side batches ──────────────────────
+    # We never materialise the full (n_hal × n_works) matrix.
+    # Instead we densify HAL_BATCH rows at a time:
+    #   HAL_BATCH=500, n_works=15M → each slice is 500 × 15M × 4 bytes ≈ 30 GB
+    # That's still large; reduce HAL_BATCH further if memory is tight.
+    # The works_matrix stays sparse throughout — never densified.
+    for start in range(0, len(hal_titles_norm), HAL_BATCH):
+        end       = min(start + HAL_BATCH, len(hal_titles_norm))
+        hal_batch = hal_matrix[start:end]   # (batch, vocab) sparse
+
+        # Sparse × sparse.T → dense (batch, n_works).
+        # sklearn L2-normalises both matrices at fit/transform time,
+        # so this dot product directly equals cosine similarity.
+        sims = (hal_batch @ works_matrix.T).toarray()
+
+        for local_i in range(sims.shape[0]):
+            global_hal_i = start + local_i
+            row = sims[local_i]   # 1-D array of cosine scores, length = n_works
+
+            # ── 6. Top-k retrieval ─────────────────────────────────────────────
+            # argpartition is O(n) — rearranges the array so the TOP_K highest
+            # values land at the end, without fully sorting the whole array.
+            # We then sort only those TOP_K positions: O(TOP_K log TOP_K) ≈ O(1).
+            # Full argsort on 15M values would be O(n log n) — 100× slower.
+            if len(row) <= TOP_K:
+                topk = np.argsort(row)[::-1]
+            else:
+                part = np.argpartition(row, -TOP_K)[-TOP_K:]
+                topk = part[np.argsort(row[part])[::-1]]
+
+            # Drop candidates that didn't clear the cosine threshold.
+            # This avoids paying rapidfuzz costs on implausible matches.
+            topk = topk[row[topk] >= TFIDF_THRESHOLD]
+            if len(topk) == 0:
+                continue
+
+            # ── 7. Rapidfuzz reranking ─────────────────────────────────────────
+            # We call token_set_ratio on at most TOP_K pairs — never on all works.
+            # token_set_ratio: tokenises both strings, scores the sorted
+            # intersection + remainders. Handles word reordering and subtitles.
+            hal_orig   = hal_titles_orig[global_hal_i]
+            best_score = -1
+            best_idx   = None
+            best_tfidf = 0.0
+
+            for j, w_idx in enumerate(topk):
+                score = fuzz.token_set_ratio(hal_orig, works_titles_orig[w_idx])
+                if score > best_score:
+                    best_score = score
+                    best_idx   = w_idx
+                    best_tfidf = float(row[w_idx])
+
+            if best_score >= FUZZ_THRESHOLD:
+                title_matches.append({
+                    "docid":           hal_docids[global_hal_i],
+                    "openalex_id":     works_ids[best_idx],
+                    "matched_title":   works_titles_orig[best_idx],
+                    "matched_journal": works_journals[best_idx],
+                    "fuzz_score":      best_score,
+                    "tfidf_score":     best_tfidf,
+                })
+
+    # ── 8. Explicitly free the large objects before the next year ─────────────
+    # Python's garbage collector will eventually reclaim these, but with objects
+    # this large it's safer to be explicit — avoids two year-slices coexisting.
+    del works_matrix, hal_matrix, works_year_pl, sims
+
+# ── Collect ───────────────────────────────────────────────────────────────────
+matches_pl = pl.DataFrame(title_matches) if title_matches else pl.DataFrame()
+
+
+
+#########################################EXTRA STUFF ###################################################################
 # Match by DOI with duckDB
 doi_matches = con.execute("""
     SELECT
@@ -535,22 +537,3 @@ without_doi = pubs_hal_df[pubs_hal_df["doiId_s"].isna() | (pubs_hal_df["doiId_s"
 def chunk_list(lst, size=100):
     for i in range(0, len(lst), size):
         yield lst[i:i + size]
-
-
-con = duckdb.connect()
-con.execute("""
-    SET s3_endpoint='biosphere-s3.france-bioinformatique.fr';
-    SET s3_url_style='path';
-    SET s3_use_ssl=true;
-""")
-
-
-
-
-institutions_geo_ddb = con.execute("""
-    SELECT 
-    *
-    FROM read_parquet('s3://openalex/works.parquet')
-""")
-
-institutions_geo_pl = institutions_geo_ddb.pl()
