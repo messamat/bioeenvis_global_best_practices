@@ -1,7 +1,5 @@
-import re
-
-from src.lit_utility_functions import *
-from src.set_up import *
+from lit_utility_functions import *
+from set_up import *
 from typing import Iterable, List, Dict, Any
 
 import math
@@ -30,8 +28,9 @@ HAL_SEARCH = "https://api.archives-ouvertes.fr/search/"
 HAL_STRUCTURE = "https://api.archives-ouvertes.fr/ref/structure/"
 rows_per_page = 10000
 
-#Lab list
-collections_url_list = ['https://cnrs.hal.science/AMPERE/',
+#Collections, not lab list
+collections_url_list = [
+    'https://cnrs.hal.science/AMPERE/',
 'https://hal.inrae.fr/BF2I',
 'https://insa-lyon.hal.science/DEEP',
 'https://hal.inrae.fr/UMREPIA',
@@ -77,9 +76,10 @@ structure_id_dict = {
 
 
 # ------------------------------
-# Normalize structure dictionary
+# Fetch structure metadata
 # ------------------------------
 def normalize_structure_ids(struct_dict: Dict[str, Iterable[int] | int]) -> Dict[str, List[int]]:
+    # Normalize structure/institution dictionary
     out = {}
     for lab, ids in struct_dict.items():
         if isinstance(ids, int):
@@ -89,9 +89,6 @@ def normalize_structure_ids(struct_dict: Dict[str, Iterable[int] | int]) -> Dict
     return out
 
 
-# ------------------------------
-# Fetch structure metadata
-# ------------------------------
 def fetch_structure_dataframe(struct_ids: List[int],
                               session: requests.Session,
                               batch_size: int = 10000) -> pd.DataFrame:
@@ -143,7 +140,7 @@ def fetch_structure_dataframe(struct_ids: List[int],
 # ------------------------------
 # Extract all structure IDs (main + aliases)
 # ------------------------------
-def extract_all_structure_ids(structure_df: pd.DataFrame) -> List[int]:
+def extract_all_hal_structure_ids(structure_df: pd.DataFrame) -> List[int]:
     """
     Return a list of all docids and aliases.
     """
@@ -169,9 +166,7 @@ session = requests.Session()
 structure_df = fetch_structure_dataframe(all_ids, session)
 
 #get all IDs for publication/author extraction
-all_struct_ids = extract_all_structure_ids(structure_df)
-
-
+all_struct_ids = extract_all_hal_structure_ids(structure_df)
 
 ########################################################################################################################
 # GET PUBLICATIONS
@@ -254,54 +249,19 @@ def fetch_publications_batched(
 
 # Build query and fetch publications
 publications_df = fetch_publications_batched(struct_ids=all_struct_ids, session=session)
+publications_df
 
 ########################################################################################################################
 # GET AUTHORS
 ########################################################################################################################
-def extract_author_affiliation(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Extract unique author-lab pairs from structHasAuthId_fs field.
-    Generates a unique_author_id for each distinct HAL author.
-    """
-    records = []
-
-    pattern = re.compile(
-        r"^(?P<struct_id>\d+)_FacetSep_(?P<struct_name>.*?)_JoinSep_(?P<auth_docid>[\d\-]+)_FacetSep_(?P<author_fullname>.+)$"
-    )
-
-    for _, row in df.iterrows():
-        struct_auth_list = row.get("structHasAuthId_fs", [])
-        if not struct_auth_list:
-            continue
-
-        for item in struct_auth_list:
-            m = pattern.match(item)
-            if m:
-                records.append({
-                    "docid": row.get("docid"),
-                    "struct_id": m.group("struct_id"),
-                    "struct_name": m.group("struct_name"),
-                    "author_docid": m.group("auth_docid"),
-                    "author_fullname": m.group("author_fullname")
-                })
-            else:
-                print("Warning: couldn't parse structHasAuthId_fs:", item)
-
-    df_auth_aff = pd.DataFrame(records)
-    # Keep only unique pairs per author-lab
-    df_auth_aff = df_auth_aff.drop_duplicates(subset=["author_docid", "struct_id"])
-    return df_auth_aff
-
-authors_affiliations_df = extract_author_affiliation(publications_df)
+authors_affiliations_df = extract_hal_author_affiliation(publications_df)
+#Keep only Bioeenvis structure-author pairs
 authors_affiliations_df_sub = authors_affiliations_df[authors_affiliations_df['struct_id'].isin((str(i) for i in all_struct_ids))]
 
 #For authors actually associated with a person in HAL, retrieve all records for that person
 def fetch_basic_authors_batched(docids: list[str], session: requests.Session, batch_size: int = 50) -> pd.DataFrame:
     """
-    Fetch basic author info for HAL author docids that do not have a person_i
-    (i.e. identifiers like '363342-0').
-
-    Returns basic fields: firstname, lastname, fullname.
+    For HAL author docids, fetch basic author info: firstname, lastname, fullname.
     """
     all_records = []
 
@@ -324,7 +284,7 @@ def fetch_basic_authors_batched(docids: list[str], session: requests.Session, ba
         params = {
             "q": full_query,
             "fl": ",".join(fl_list),
-            "rows": 1000,
+            "rows": 10000,
             "wt": "json"
         }
 
@@ -347,7 +307,7 @@ def fetch_basic_authors_batched(docids: list[str], session: requests.Session, ba
 
 def fetch_persons_batched(person_ids: list[int], session: requests.Session, batch_size: int = 50) -> pd.DataFrame:
     """
-    Fetch ORCID IDs for a list of HAL person IDs in batches.
+    For a list of HAL person IDs, fetch all info (including ORCID IDs) in batches.
     Returns a DataFrame with one row per author form (HAL may return multiple forms per person).
     """
     import pandas as pd
@@ -407,7 +367,9 @@ person_id_series= authors_affiliations_df_sub['author_docid'].str.split('-').str
 person_id_list = list(person_id_series)
 person_id_list.remove('0')
 
-authors_without_person_id_series = authors_affiliations_df_sub[authors_affiliations_df_sub['author_docid'].str.split('-').str[-1]=='0']['author_docid']
+authors_without_person_id_series = authors_affiliations_df_sub[authors_affiliations_df_sub['author_docid'].\
+                                                                   str.split('-').\
+                                                                   str[-1]=='0']['author_docid']
 
 author_meta_df = pd.concat([fetch_persons_batched(person_id_list, session, batch_size=50),
                             fetch_basic_authors_batched(list(authors_without_person_id_series), session, batch_size = 50)
@@ -422,12 +384,16 @@ author_meta_df['researcherid'] = author_meta_df['researcherid'].apply(
 
 author_meta_df_nodupli = author_meta_df.\
     sort_values(by=['last_name', 'first_name','valid'], ascending=False).\
-    drop_duplicates(subset=['full_name', 'person_i', 'orcid'])
+    drop_duplicates(subset=['full_name', 'person_i', 'docid', 'orcid']).\
+    rename(columns={'docid':'author_docid'})
 
 ########################################################################################################################
 #Format and output data
 ########################################################################################################################
 publications_df_sub = publications_df[publications_df['docType_s'].isin(['ART', 'UNDEFINED', 'OUV'])]
 
-author_meta_df_nodupli.to_csv(Path(rootdir, "data", "author_bioeenvis_meta_df.csv"), encoding='utf-8', index=False)
+(pd.DataFrame({'struct_id':all_struct_ids}).
+ to_csv(Path(rootdir, "data", "all_bioeenvis_struct_ids_series.csv"), encoding='utf-8', index=False))
 publications_df_sub.to_csv(Path(rootdir, "data", "publications_bioeenvis_meta_df.csv"), encoding='utf-8', index=False)
+authors_affiliations_df.to_csv(Path(rootdir, "data", "authors_affiliations_df.csv"), encoding='utf-8', index=False)
+author_meta_df_nodupli.to_csv(Path(rootdir, "data", "author_bioeenvis_meta_df.csv"), encoding='utf-8', index=False)

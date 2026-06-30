@@ -1,13 +1,15 @@
 # Function to export OpenAlex works to RIS
-from src.lib import openalex_formatter_ris
+from lib import openalex_formatter_ris
 
 #Import necessary libraries
+import ast
 import collections
 from datetime import datetime, UTC
 from inspect import getsourcefile
 import itertools
 #import litstudy  # Use pip install git+https://github.com/NLeSC/litstudy to download dev version
 import nameparser
+import nltk
 import numpy as np
 import os
 import pandas as pd
@@ -102,11 +104,11 @@ def _retrieve_oa_recs(in_query, n_max, verbose=True):
 
 
 def retrieve_pickle_oa_recs(in_query, out_pkl_path, n_max, overwrite=False):
-    if (not out_pkl.exists()) or overwrite:
+    if (not out_pkl_path.exists()) or overwrite:
         retrieved_recs_json = _retrieve_oa_recs(in_query=in_query, n_max=n_max)
         # Serialize records
         if len(retrieved_recs_json) > 0:
-            with open(out_pkl, 'wb') as f:
+            with open(out_pkl_path, 'wb') as f:
                 pickle.dump(retrieved_recs_json, f)
 
 
@@ -424,10 +426,8 @@ def combine_2w_regex(pattern1: str,
         The compiled regex pattern string.
     """
     p1_p2 = rf"{pattern1}\W*{pattern2}\b"
-
-    if precede:
-        regexp = p1_p2
-    else:
+    regexp = p1_p2
+    if not precede:
         regexp = f"({regexp})|({pattern2}\\W*{pattern1}\\b)"
     return regexp
 
@@ -750,3 +750,61 @@ def export_oalex_works_to_ris(
     except Exception as e:  # Catch remaining exceptions
         raise Exception(f"An unexpected error occurred: {e}")
 
+
+def extract_hal_author_affiliation(df: pd.DataFrame, drop_duplicate_pairs: bool = True) -> pd.DataFrame:
+    """
+    Extract unique author-lab pairs from structHasAuthId_fs field.
+    Generates a unique_author_id for each distinct HAL author.
+    """
+    records = []
+
+    #Create regex groups from pattern
+    #Identifiant de structure + _FacetSep_ + Nom structure + _JoinSep_ + Identifiant Auteur + _FacetSep_ + Nom auteur
+    pattern = re.compile(
+        r"^(?P<struct_id>\d+)_FacetSep_(?P<struct_name>.*?)_JoinSep_(?P<auth_docid>[\d\-]+)_FacetSep_(?P<author_fullname>.+)$"
+    )
+
+    #For each publication
+    for _, row in df.iterrows():
+        #Retrieve non-null structure-author pairs
+        struct_auth_list = row.get("structHasAuthId_fs", [])
+        if not struct_auth_list:
+            continue
+
+        #Parse each structure-author pair
+        for item in struct_auth_list:
+            m = pattern.match(item)
+            if m:
+                records.append({
+                    "docid": row.get("docid"),
+                    "struct_id": m.group("struct_id"),
+                    "struct_name": m.group("struct_name"),
+                    "author_docid": m.group("auth_docid"),
+                    "author_fullname": m.group("author_fullname")
+                })
+            else:
+                print("Warning: couldn't parse structHasAuthId_fs:", item)
+
+    df_auth_aff = pd.DataFrame(records)
+    # Keep only unique pairs per author-lab
+    if drop_duplicate_pairs:
+        df_auth_aff = df_auth_aff.drop_duplicates(subset=["author_docid", "struct_id"])
+    return df_auth_aff
+
+def parse_col(entry):
+    """Parse a string to Python object if it looks like a list or dict, else return string."""
+    if pd.isna(entry) or entry == '':
+        return None
+
+    if isinstance(entry, str):
+        # Trim whitespace
+        s = entry.strip()
+
+        # Check if it looks like a list or dict
+        if (s.startswith('[') and s.endswith(']')) or (s.startswith('{') and s.endswith('}')):
+            try:
+                return ast.literal_eval(s)
+            except (ValueError, SyntaxError):
+                return s  # fallback: return original string if parsing fails
+        else:
+            return s  # simple string, return as-is
