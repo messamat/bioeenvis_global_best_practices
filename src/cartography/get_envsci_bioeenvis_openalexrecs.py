@@ -1,9 +1,11 @@
-from src.lit_utility_functions import *
-from src.set_up import *
+from lit_utility_functions import *
+from set_up import *
 from rapidfuzz import fuzz
+from tqdm import tqdm  # For progress bars
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-#HAL vioeenvis: https://hal.science/BIOEENVIS
+#HAL Bioeenvis: https://hal.science/BIOEENVIS
 #List des labos: https://bioeenvis.universite-lyon.fr/laboratoires-et-infrastructures-de-recherche/laboratoires-membres/
 
 pyalex.config.max_retries = 5
@@ -40,6 +42,7 @@ def query_openalex_doi_batch(dois):
 
     rows = []
     for page in query.paginate(per_page=200):
+        print('try')
         for w in page:
             doi = w.get("doi")
             if doi:
@@ -57,7 +60,7 @@ doi_list = with_doi["doiId_s"].tolist()
 
 all_results = []
 
-for batch in chunk_list(doi_list, 25):
+for batch in chunk_list(doi_list, 5):
     print(batch)
     res = query_openalex_doi_batch(batch)
     all_results.extend(res)
@@ -78,29 +81,21 @@ pubs_hal_df_matched = pubs_hal_df.merge(
 df_unmatched = pubs_hal_df_matched[pubs_hal_df_matched ["openalex_id"].isna()]
 
 def match_title_record(row):
-
     title = row["title_s"]
     #year = row["producedDateY_i"]
 
     try:
-
         query = Works().search(title)
-
         #if pd.notna(year):
         #    query = query.filter(publication_year=year)
-
         results = query.get(per_page=5)
-
         best = None
         best_score = 0
 
         for w in results:
-
             oa_title = w["display_name"]
-
             if w.get("primary_location") and w["primary_location"].get("source"):
                 oa_journal = w["primary_location"]["source"]["display_name"]
-
             title_score = fuzz.ratio(title.lower(), oa_title.lower())
 
         if title_score >= 90:
@@ -118,22 +113,19 @@ def match_title_record(row):
 
     return None
 
-records = df_unmatched.to_dict("records")
+no_doi_match_results = []
+for r in tqdm(df_unmatched.to_dict("records"), desc=f"Translating from english with Google"):
+    match_res = match_title_record(r)
+    if res:
+        no_doi_match_results.append(match_res)
 
-results = []
-
-MAX_WORKERS = 10   # safe for OpenAlex API
-
-with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-
-    futures = [executor.submit(match_title_record, r) for r in records]
-
-    for future in as_completed(futures):
-
-        res = future.result()
-
-        if res:
-            results.append(res)
+#MAX_WORKERS = 8   # safe for OpenAlex API
+#with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+#    futures = [executor.submit(match_title_record, r) for r in records]
+#    for future in as_completed(futures):
+#        res = future.result()
+#        if res:
+#            results.append(res)
 
 title_matches = pd.DataFrame(results)
 
